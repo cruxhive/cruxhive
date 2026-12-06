@@ -95,6 +95,10 @@ def _propose_entry(root: str, etype: str, topic: str, scope: str, content: str):
         raise ValueError(f"Invalid type '{etype}'. Use: {', '.join(sorted(_VALID_TYPES))}")
     if not topic or not content:
         raise ValueError("topic and content are required")
+    from .. import docsys as _docsys
+    redirect = _docsys.propose_redirect(root, etype, topic, content, scope or "project")
+    if redirect:
+        raise ValueError(redirect)
 
     date = datetime.date.today().isoformat()
     slug = topic.lower().replace(" ", "-").replace("/", "-")[:40]

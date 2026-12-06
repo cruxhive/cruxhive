@@ -111,6 +111,36 @@ The body, in markdown. Explain what's true, when, and why.
 
 `cruxhive propose` builds this for you interactively.
 
+## Source classes and docsys projects
+
+Every indexed path gets a kind: `pointer` (`.llm/knowledge/`), `register` (`.llm/requirements/`), `guide` (`docs/`), `plan`, `slice`, `handoff`, `pending`, `archive` (`*/archive/*`), or `entry` (curated knowledge). For a project with `.llm/docs-system.yaml` (docsys), the paths come from that file and retrieval:
+
+- ranks docsys pointers and the register first, guides next, and demotes plans, slices and handoffs (unless the question asks for a plan);
+- drops `archive/` and documents whose front-matter `status` is retired, superseded, archived, obsolete, deprecated, abandoned, replaced or withdrawn;
+- reads `<knowledge_dir>/manifest.json` when present and drops pointers that are `stale: true` or older than `freshness_days`;
+- in the prompt hook, labels pointers with ID, status, last-verified and `source: docsys`, and replaces a plan that cites a register ID with the pointer that owns it;
+- redirects a `context_propose` that reads like a product rule to a docsys draft item instead of storing it.
+
+Projects without docsys rank exactly as before. Override anything in `.llm/cruxhive.toml`:
+
+```toml
+[sources.kinds]          # kind -> globs; replaces that kind's defaults
+plan = [".llm/plans/*", ".llm/roadmap/*"]
+
+[ranking]
+enabled = true           # opt in without docsys
+weights = { pointer = 4.0, register = 3.0, guide = 1.5, plan = 0.25 }
+exclude_kinds = ["archive"]
+
+[inject]
+max_items = 3
+
+[docsys]
+manifest = ".llm/knowledge/manifest.json"
+freshness_days = 30
+propose_redirect = true
+```
+
 ## Architecture
 
 - **Storage**: SQLite FTS5 (BM25) + optional `sqlite-vec` + Nomic Embed v1.5
