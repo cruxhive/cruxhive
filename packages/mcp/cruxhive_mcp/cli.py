@@ -140,6 +140,13 @@ def propose() -> None:
         print(f"  \033[31m✗\033[0m  Invalid type '{entry_type}'. Use: {', '.join(sorted(valid_types))}", file=sys.stderr)
         sys.exit(1)
 
+    # Docsys projects own product rules in their register: redirect, don't store.
+    from . import docsys as _docsys
+    redirect = _docsys.propose_redirect(root, entry_type, topic, content, scope)
+    if redirect:
+        print(f"  \033[33m→\033[0m  {redirect}", file=sys.stderr)
+        sys.exit(2)
+
     date = datetime.date.today().isoformat()
     slug = topic.lower().replace(" ", "-").replace("/", "-")[:40]
     pending_dir = Path(root) / ".llm" / "pending"
@@ -1135,13 +1142,15 @@ def search() -> None:
             ]
         else:
             conn = _store.connect(root)
-            bm25 = _store.search_bm25(conn, args[0], n * 2)
+            bm25 = _store.search_bm25(conn, args[0], max(n * 2, _store.CANDIDATE_POOL))
             hits = _store.rrf_fuse(bm25, [], conn=conn, query=args[0])[:n]
             conn.close()
             out = [
                 {"path": h.get("path"), "topic": h.get("topic"),
                  "type": h.get("type"), "snippet": (h.get("snippet") or "")[:160],
-                 "entity_match": h.get("_entity_match", 0)}
+                 "entity_match": h.get("_entity_match", 0),
+                 **({"kind": h["_kind"]} if h.get("_kind") else {}),
+                 **({"status": h["_status"]} if h.get("_status") else {})}
                 for h in hits
             ]
         result_n = len(out)
@@ -1226,7 +1235,6 @@ def inject() -> None:
     import re
     import time as _time
 
-    TOP_N = 3
     MAX_SNIPPET = 220
 
     try:
@@ -1243,17 +1251,30 @@ def inject() -> None:
     if not os.path.isdir(os.path.join(cwd, ".llm")):
         return
 
+    from . import docsys as _docsys
     from . import events as _events
+    from . import sources as _sources
     from . import store as _store
 
     t0 = _time.perf_counter()
     try:
+        prof = _sources.profile_for_root(cwd)
+        top_n = prof.max_items if prof else 3
         conn = _store.connect(cwd)
         # search_bm25 now keyword-ORs internally (store.fts_or_query), so the
         # raw prompt is fine here; rrf_fuse keeps the raw prompt for entity boost.
-        bm25 = _store.search_bm25(conn, prompt, 8)
-        hits = _store.rrf_fuse(bm25, [], conn=conn, query=prompt)[:6]
+        # The pool is wide because reranking by source class (docsys pointers
+        # first, plans demoted) can only promote what BM25 returned.
+        bm25 = _store.search_bm25(conn, prompt, _store.CANDIDATE_POOL)
+        hits = _store.rrf_fuse(bm25, [], conn=conn, query=prompt)[:12]
         hits = _relevance_floor(conn, hits, prompt)
+        # A plan/slice/handoff citing a register ID that a docsys pointer owns
+        # is replaced by that pointer: the plan is history, the pointer is the rule.
+        if prof and prof.active:
+            try:
+                hits = _docsys.dedupe_by_id(conn, prof, hits)
+            except Exception:
+                pass
         try:
             pending_n = _store.stats(conn)["pending"]
         except Exception:
@@ -1275,9 +1296,13 @@ def inject() -> None:
         if len(snippet) > MAX_SNIPPET:
             snippet = snippet[:MAX_SNIPPET] + "…"
         seen.add(path)
-        label = h.get("topic") or os.path.splitext(os.path.basename(path))[0]
-        picked.append((h.get("type") or "note", label, path, snippet))
-        if len(picked) >= TOP_N:
+        dlabel = _docsys.label(h)
+        label = dlabel or h.get("topic") or os.path.splitext(os.path.basename(path))[0]
+        if dlabel and h.get("_title") and h["_title"] not in snippet:
+            snippet = f"{h['_title']}. {snippet}"[:MAX_SNIPPET]
+        typ = "rule" if dlabel and h.get("_item_id") else ("pointer" if dlabel else (h.get("type") or "note"))
+        picked.append((typ, label, path, snippet))
+        if len(picked) >= top_n:
             break
 
     try:
@@ -1298,6 +1323,14 @@ def inject() -> None:
         "relevant decision/constraint is MISSING here, propose it via context_propose.",
         "",
     ]
+    if prof and prof.docsys:
+        lines[-1:-1] = [
+            "Items marked `source: docsys` are generated pointers to this project's "
+            "requirements register, the single source of truth for product rules: "
+            "follow the pointer (or `docsys brief <app>`) for the current rule. Plans "
+            "and slices are history. Product rules go into the register as a draft "
+            "item, not into context_propose.",
+        ]
     for typ, label, path, snippet in picked:
         lines.append(f"• [{typ}] {label} ({path}): {snippet}")
     if pending_n >= 3:

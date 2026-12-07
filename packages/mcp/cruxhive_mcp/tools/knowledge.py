@@ -84,7 +84,7 @@ def register(mcp: FastMCP) -> None:
         result_paths: list[str] = []
         try:
             conn = _store.connect(root)
-            bm25 = _store.search_bm25(conn, query, n * 2)
+            bm25 = _store.search_bm25(conn, query, max(n * 2, _store.CANDIDATE_POOL))
             vec_results: list[dict] = []
 
             from .. import embedder as _emb
@@ -146,9 +146,13 @@ def register(mcp: FastMCP) -> None:
                     conf_str = f"{conf} · {age}d old"
                 else:
                     conf_str = conf
+                kind = r.get("_kind")
+                src = " · source: docsys" if r.get("_docsys") else ""
+                status = f" · status: {r['_status']}" if r.get("_status") else ""
                 lines.append(
                     f"**{i}. {r['path']}**  "
                     f"[{r.get('type','?')}] [{conf_str}] · {approved}"
+                    + (f" · kind: {kind}" if kind else "") + status + src
                 )
                 if r.get("topic"):
                     lines.append(f"   _Topic: {r['topic']}_")
@@ -248,6 +252,12 @@ def register(mcp: FastMCP) -> None:
                 f"Invalid type '{type}'. "
                 f"Must be one of: {', '.join(sorted(_VALID_TYPES))}"
             )
+        # Docsys projects own their product rules in the register; a proposal
+        # that reads like one is redirected there instead of being stored.
+        from .. import docsys as _docsys
+        redirect = _docsys.propose_redirect(root, type, topic, content, scope)
+        if redirect:
+            return redirect
 
         date = datetime.date.today().isoformat()
         slug = topic.lower().replace(" ", "-").replace("/", "-")[:40]

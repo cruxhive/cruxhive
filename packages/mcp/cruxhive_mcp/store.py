@@ -94,9 +94,23 @@ def connect(root: str) -> sqlite3.Connection:
 #       "ALTER TABLE entries ADD COLUMN rejected_by TEXT",
 #   ))
 
-_MIGRATIONS: list[tuple[str, str]] = [
-    # No migrations yet — schema_migrations table is created on first connect,
-    # tracking begins from this revision (cruxhive-mcp >= 0.7).
+def _m002_status_and_item_id(conn: sqlite3.Connection) -> None:
+    """Add `status` (front-matter status: active / superseded / retired ...)
+    and `item_id` (front-matter `id`, e.g. a docsys register ID) so retrieval
+    can exclude retired documents and dedupe by ID. Column-existence checks
+    make a half-applied run safe to retry. mtime is cleared so the next
+    index() re-reads every file and backfills both columns."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+    for col in ("status", "item_id"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE entries ADD COLUMN {col} TEXT")
+    conn.execute("UPDATE entries SET mtime = NULL")
+
+
+_MIGRATIONS: list[tuple[str, object]] = [
+    # schema_migrations table is created on first connect, tracking begins
+    # from cruxhive-mcp >= 0.7. A migration is SQL text or a callable(conn).
+    ("002-entries-status-item-id", _m002_status_and_item_id),
 ]
 
 
@@ -119,7 +133,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if mid in applied:
             continue
         try:
-            conn.executescript(sql)
+            if callable(sql):
+                sql(conn)
+            else:
+                conn.executescript(sql)
             conn.execute(
                 "INSERT INTO schema_migrations(id, applied_at) VALUES (?, ?)",
                 (mid, datetime.datetime.now(datetime.timezone.utc).isoformat()),
@@ -371,19 +388,24 @@ def index(root: str, embedder=None) -> int:
         conn.execute("""
             INSERT INTO entries
                 (path, type, scope, topic, valid_at, invalid_at,
-                 confidence, source, approved_by, content, mtime)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                 confidence, source, approved_by, status, item_id, content, mtime)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET
                 type=excluded.type, scope=excluded.scope, topic=excluded.topic,
                 valid_at=excluded.valid_at, invalid_at=excluded.invalid_at,
                 confidence=excluded.confidence, source=excluded.source,
-                approved_by=excluded.approved_by, content=excluded.content,
+                approved_by=excluded.approved_by, status=excluded.status,
+                item_id=excluded.item_id, content=excluded.content,
                 mtime=excluded.mtime
         """, (
             rel,
             meta.get("type"), meta.get("scope"), meta.get("topic"),
             meta.get("valid_at"), meta.get("invalid_at"),
             meta.get("confidence"), meta.get("source"), meta.get("approved_by"),
+            # Front-matter keys are lowercased by the parser, so plans that
+            # write `Status:` land here too. Used to drop retired/superseded
+            # documents and to label docsys pointers in the prompt hook.
+            meta.get("status"), meta.get("id"),
             # Index the BODY, not the raw file. entries.content is the FTS5
             # external-content source, so storing `text` put every frontmatter
             # token (approved, human, high, medium, project, confidence, ...)
@@ -565,6 +587,11 @@ def _entity_boost_paths(conn: sqlite3.Connection, query: str) -> dict[str, int]:
     return {r["path"]: r["shared"] for r in rows}
 
 
+#: BM25 candidates fetched before fusion. Source-class reranking (docsys.py)
+#: can only promote a pointer that is in the pool, and long plans crowd short
+#: pointers out of a small one; 40 rows of FTS5 is still sub-millisecond.
+CANDIDATE_POOL = 40
+
 #: Multiplier applied to entries carrying a type or topic — ones somebody wrote
 #: on purpose — over untyped working documents. See rrf_fuse.
 CURATION_BOOST = 2.0
@@ -666,6 +693,16 @@ def rrf_fuse(
                 # as that set grows before trusting the constant.
                 if item.get("type") or item.get("topic"):
                     scores[p] *= CURATION_BOOST
+
+        # Source classes (sources.py / docsys.py): for a docsys project, or one
+        # that opted in via .llm/cruxhive.toml, lead with generated pointers and
+        # the register, demote plans/slices/handoffs, and drop archived,
+        # retired and stale-pointer candidates. A no-op for every other project.
+        try:
+            from . import docsys as _docsys
+            _docsys.rerank(conn, _root_of(conn), by_path, scores, query)
+        except Exception:
+            pass  # ranking refinements must never break retrieval
 
     return [by_path[p] for p in sorted(scores, key=lambda x: -scores[x])]
 
